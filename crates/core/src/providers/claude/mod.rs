@@ -214,32 +214,136 @@ impl ProviderBackend for ClaudeBackend {
     async fn stage_credentials(
         &self,
         source: CredentialLocation<'_>,
-        _destination: &Path,
+        destination: &Path,
     ) -> Result<()> {
         #[cfg(target_os = "macos")]
-        if self.use_system_keychain {
-            return crate::platform::keychain::stage(source, _destination).await;
+        {
+            if self.use_system_keychain {
+                return crate::platform::keychain::stage(source, destination).await;
+            }
+            match source {
+                CredentialLocation::Default => Err(Error::Unsupported(
+                    "Adopting the default Claude login requires the macOS Keychain.".into(),
+                )),
+                CredentialLocation::Home(_) => Ok(()),
+            }
         }
-        match source {
-            CredentialLocation::Default => Err(Error::Unsupported(
-                "Adopting the default Claude login requires the macOS Keychain.".into(),
-            )),
-            CredentialLocation::Home(_) => Ok(()),
+        #[cfg(not(target_os = "macos"))]
+        {
+            match source {
+                CredentialLocation::Default => {
+                    if let Some(source_file) = credentials_file::path(CredentialLocation::Default) {
+                        credentials_file::stage(&source_file, destination)?;
+                    }
+                    Ok(())
+                }
+                CredentialLocation::Home(_) => Ok(()),
+            }
         }
     }
 
-    async fn has_credentials(&self, _location: CredentialLocation<'_>) -> Result<bool> {
+    async fn has_credentials(&self, location: CredentialLocation<'_>) -> Result<bool> {
         #[cfg(target_os = "macos")]
-        if self.use_system_keychain {
-            return crate::platform::keychain::has_credentials(_location).await;
+        {
+            if self.use_system_keychain {
+                return crate::platform::keychain::has_credentials(location).await;
+            }
+            Ok(false)
         }
-        Ok(false)
+        #[cfg(not(target_os = "macos"))]
+        {
+            credentials_file::has(location)
+        }
     }
 
-    async fn remove_credentials(&self, _location: CredentialLocation<'_>) -> Result<()> {
+    async fn remove_credentials(&self, location: CredentialLocation<'_>) -> Result<()> {
         #[cfg(target_os = "macos")]
-        if self.use_system_keychain {
-            return crate::platform::keychain::remove(_location).await;
+        {
+            if self.use_system_keychain {
+                return crate::platform::keychain::remove(location).await;
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            credentials_file::remove(location)
+        }
+    }
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+mod credentials_file {
+    use std::fs::{self, OpenOptions};
+    use std::io::{self, Write};
+    #[cfg(unix)]
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+
+    use crate::providers::CredentialLocation;
+    use crate::runtime::create_private_dir;
+    use crate::{Error, Result};
+
+    pub(super) const FILE_NAME: &str = ".credentials.json";
+
+    pub(super) fn path(location: CredentialLocation<'_>) -> Option<PathBuf> {
+        match location {
+            CredentialLocation::Default => {
+                std::env::home_dir().map(|home| home.join(".claude").join(FILE_NAME))
+            }
+            CredentialLocation::Home(home) => Some(home.join(FILE_NAME)),
+        }
+    }
+
+    pub(super) fn has(location: CredentialLocation<'_>) -> Result<bool> {
+        let Some(file) = path(location) else {
+            return Ok(false);
+        };
+        match fs::symlink_metadata(&file) {
+            Ok(metadata) => Ok(metadata.is_file()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(super) fn remove(location: CredentialLocation<'_>) -> Result<()> {
+        let Some(file) = path(location) else {
+            return Ok(());
+        };
+        match fs::remove_file(&file) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(super) fn stage(source: &Path, destination: &Path) -> Result<()> {
+        let bytes = match fs::read(source) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        create_private_dir(destination)?;
+        let destination_file = destination.join(FILE_NAME);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&destination_file).map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                Error::Provider("The destination Claude credential file already exists.".into())
+            } else {
+                error.into()
+            }
+        })?;
+        let write = (|| -> io::Result<()> {
+            #[cfg(unix)]
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            file.write_all(&bytes)?;
+            file.sync_all()
+        })();
+        if let Err(error) = write {
+            let _ = fs::remove_file(&destination_file);
+            return Err(error.into());
         }
         Ok(())
     }
@@ -247,8 +351,15 @@ impl ProviderBackend for ClaudeBackend {
 
 #[cfg(test)]
 mod plan_tests {
-    use super::plan_from_profile;
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
     use serde_json::json;
+
+    use super::{credentials_file, plan_from_profile};
+    use crate::Error;
+    use crate::providers::CredentialLocation;
 
     #[test]
     fn profile_plan_name_is_lowercased() {
@@ -261,5 +372,47 @@ mod plan_tests {
         assert_eq!(plan_from_profile(&json!({})), None);
         let blank = json!({"oauthAccount": {"planDisplayName": " "}});
         assert_eq!(plan_from_profile(&blank), None);
+    }
+
+    #[test]
+    fn file_credentials_stage_detect_and_remove() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp
+            .path()
+            .join("default")
+            .join(credentials_file::FILE_NAME);
+        let destination = temp.path().join("account");
+
+        // Missing source is a no-op.
+        credentials_file::stage(&source, &destination).unwrap();
+        assert!(!credentials_file::has(CredentialLocation::Home(&destination)).unwrap());
+
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, br#"{"claudeAiOauth":{"accessToken":"tok"}}"#).unwrap();
+
+        credentials_file::stage(&source, &destination).unwrap();
+        assert!(credentials_file::has(CredentialLocation::Home(&destination)).unwrap());
+
+        let staged = destination.join(credentials_file::FILE_NAME);
+        assert_eq!(
+            fs::read(&staged).unwrap(),
+            br#"{"claudeAiOauth":{"accessToken":"tok"}}"#
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&staged).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Refuses to overwrite an existing destination credential file.
+        assert!(matches!(
+            credentials_file::stage(&source, &destination),
+            Err(Error::Provider(_))
+        ));
+
+        credentials_file::remove(CredentialLocation::Home(&destination)).unwrap();
+        assert!(!credentials_file::has(CredentialLocation::Home(&destination)).unwrap());
+        // Removing a missing credential file is idempotent.
+        credentials_file::remove(CredentialLocation::Home(&destination)).unwrap();
     }
 }

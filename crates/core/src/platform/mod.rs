@@ -1,2 +1,2 @@
-#[cfg(any(target_os = "macos", all(test, unix)))]
+#[cfg(unix)]
 pub mod keychain;
