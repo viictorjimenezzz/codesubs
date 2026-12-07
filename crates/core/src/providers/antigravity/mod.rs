@@ -111,6 +111,7 @@ pub fn activate(home: &Path, user_home: &Path) -> Result<()> {
         Err(error) => return Err(error.into()),
     }
     symlink(&token, &link)?;
+    clear_active_keychain(user_home);
     fs::write(&marker, token.to_string_lossy().as_bytes())?;
     Ok(())
 }
@@ -121,7 +122,28 @@ fn deactivate(home: &Path, user_home: &Path) {
     if fs::read_link(&link).is_ok_and(|target| target == vault_token(home)) {
         let _ = fs::remove_file(&link);
         let _ = fs::remove_file(active_marker(home));
+        clear_active_keychain(user_home);
     }
+}
+
+/// Removes `agy`'s macOS Keychain entry (`service=gemini`, `account=antigravity`)
+/// when activating/deactivating the real user home, so `agy` reads the symlinked
+/// `~/.gemini/antigravity-cli/antigravity-oauth-token` instead of a cached token
+/// from the previous account.
+fn clear_active_keychain(user_home: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        if std::env::home_dir().as_deref() != Some(user_home) {
+            return;
+        }
+        let _ = std::process::Command::new("/usr/bin/security")
+            .args(["delete-generic-password", "-s", "gemini", "-a", "antigravity"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = user_home;
 }
 
 fn token_email(home: &Path) -> Result<String> {
