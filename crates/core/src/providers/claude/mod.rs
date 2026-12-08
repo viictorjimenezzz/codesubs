@@ -133,6 +133,22 @@ fn plan_from_profile(config: &Value) -> Option<String> {
     (!name.is_empty()).then(|| name.to_lowercase())
 }
 
+/// Ensures Claude Code skips the first-run onboarding/login prompt after
+/// `codesubs add` or `codesubs reconnect` writes OAuth credentials.
+fn mark_onboarding_complete(home: &Path) {
+    let path = home.join(".claude.json");
+    let mut config = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Some(object) = config.as_object_mut() {
+        object.insert("hasCompletedOnboarding".into(), Value::Bool(true));
+        if let Ok(bytes) = serde_json::to_vec_pretty(&config) {
+            let _ = std::fs::write(&path, bytes);
+        }
+    }
+}
+
 #[async_trait]
 impl ProviderBackend for ClaudeBackend {
     fn provider(&self) -> Provider {
@@ -208,7 +224,10 @@ impl ProviderBackend for ClaudeBackend {
         let executable = self
             .executable()
             .ok_or(Error::ExecutableNotFound(Provider::Claude))?;
-        login::run(&executable, request, progress).await
+        let home = request.home.clone();
+        login::run(&executable, request, progress).await?;
+        mark_onboarding_complete(&home);
+        Ok(())
     }
 
     async fn stage_credentials(
